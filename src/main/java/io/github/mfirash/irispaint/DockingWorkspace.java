@@ -11,7 +11,9 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Locale;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -35,6 +37,7 @@ final class DockingWorkspace extends JPanel {
 
     private final JFrame owner;
     private final EnumMap<Position, JTabbedPane> docks = new EnumMap<>(Position.class);
+    private final List<DockPanel> panels = new ArrayList<>();
     private final JSplitPane leftSplit;
     private final JSplitPane rightSplit;
     private final JSplitPane topSplit;
@@ -75,7 +78,52 @@ final class DockingWorkspace extends JPanel {
 
     void addPanel(String title, JComponent content, Position position) {
         DockPanel panel = new DockPanel(title, content, position);
+        panels.add(panel);
         addToDock(panel, position);
+    }
+
+    List<String> getPanelTitles() {
+        List<String> titles = new ArrayList<>();
+        for (DockPanel panel : panels) {
+            titles.add(panel.title);
+        }
+        return titles;
+    }
+
+    boolean isPanelVisible(String title) {
+        return findPanel(title).visible;
+    }
+
+    void setPanelVisible(String title, boolean visible) {
+        DockPanel panel = findPanel(title);
+        if (panel.visible == visible) {
+            return;
+        }
+        panel.visible = visible;
+        if (panel.floatingFrame != null) {
+            panel.floatingFrame.setVisible(visible);
+            if (visible) {
+                panel.floatingFrame.toFront();
+            }
+        } else if (visible) {
+            addToDock(panel, panel.position);
+        } else {
+            JTabbedPane tabs = docks.get(panel.position);
+            int index = tabs.indexOfComponent(panel.content);
+            if (index >= 0) {
+                tabs.removeTabAt(index);
+                updateDockVisibility(panel.position);
+            }
+        }
+    }
+
+    private DockPanel findPanel(String title) {
+        for (DockPanel panel : panels) {
+            if (panel.title.equals(title)) {
+                return panel;
+            }
+        }
+        throw new IllegalArgumentException("Unknown dock panel: " + title);
     }
 
     private JTabbedPane createDock(Position position, Dimension preferredSize) {
@@ -91,6 +139,7 @@ final class DockingWorkspace extends JPanel {
     private void addToDock(DockPanel panel, Position position) {
         removeFromCurrentHost(panel);
         panel.position = position;
+        panel.visible = true;
         JTabbedPane tabs = docks.get(position);
         tabs.addTab(panel.title, panel.content);
         int index = tabs.indexOfComponent(panel.content);
@@ -230,6 +279,7 @@ final class DockingWorkspace extends JPanel {
 
     private void floatPanel(DockPanel panel, Point location) {
         removeFromCurrentHost(panel);
+        panel.visible = true;
         JFrame frame = new JFrame(panel.title);
         frame.setUndecorated(true);
         panel.floatingFrame = frame;
@@ -383,6 +433,7 @@ final class DockingWorkspace extends JPanel {
         private final JComponent content;
         private Position position;
         private JFrame floatingFrame;
+        private boolean visible = true;
 
         DockPanel(String title, JComponent content, Position position) {
             this.title = title;

@@ -31,10 +31,12 @@ import javax.swing.SwingUtilities;
 
 final class PaintCanvas extends JPanel {
     private static final int WORKSPACE_MARGIN = 320;
+    private static final double MIRROR_POSITION_GRID = 8.0;
     private static final Color WORKSPACE_BG = new Color(90, 90, 90);
 
     enum Tool {
-        BRUSH, ERASER, BUCKET, SELECT, LASSO, PRIMITIVE, HAND, EYEDROPPER, PENCIL
+        BRUSH, ERASER, BUCKET, SELECT, LASSO, PRIMITIVE, HAND, EYEDROPPER, PENCIL,
+        PIXEL_ERASER
     }
 
     enum PrimitiveShape {
@@ -67,6 +69,21 @@ final class PaintCanvas extends JPanel {
     private int clipboardY;
     private Shape primitivePreview;
     private Path2D lassoPath;
+    private boolean mirrorEnabled;
+    private boolean placingMirrorLine;
+    private boolean settingMirrorLine;
+    private Point2D.Double mirrorLineStart;
+    private Point2D.Double mirrorLineEnd;
+    private Point2D.Double mirrorPlacementStart;
+    private Point2D.Double mirrorPreviewStart;
+    private Point2D.Double mirrorPreviewEnd;
+    private Point2D.Double mirrorRotationCenter;
+    private double mirrorRotationHalfLength;
+    private boolean rotatingMirrorLine;
+    private boolean movingMirrorLine;
+    private Point2D.Double mirrorMoveStart;
+    private Point2D.Double mirrorMoveLineStart;
+    private Point2D.Double mirrorMoveLineEnd;
     private PaintDocument.Snapshot editBefore;
     private List<BufferedImage> floatingSelections;
     private Shape transformSourceSelection;
@@ -99,12 +116,21 @@ final class PaintCanvas extends JPanel {
 
     PaintCanvas(PaintDocument document) {
         this.document = document;
+        mirrorLineStart = new Point2D.Double(document.getWidth() / 2.0, 0.0);
+        mirrorLineEnd = new Point2D.Double(document.getWidth() / 2.0, document.getHeight());
         setBackground(WORKSPACE_BG);
         updatePreferredSize();
         addMouseListener(new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent event) {
-                if (SwingUtilities.isMiddleMouseButton(event) || tool == Tool.HAND) {
+                int x = toDocumentCoordinate(event.getX());
+                int y = toDocumentCoordinate(event.getY());
+                if (mirrorEnabled && !placingMirrorLine && nearMirrorRotationHandle(x, y)) {
+                    beginMirrorRotation();
+                } else if (mirrorEnabled && !placingMirrorLine && nearMirrorLine(x, y)) {
+                    beginMirrorLineMove(x, y);
+                } else if (!placingMirrorLine
+                        && (SwingUtilities.isMiddleMouseButton(event) || tool == Tool.HAND)) {
                     beginPan(event);
                 } else {
                     beginAction(event);
@@ -135,8 +161,17 @@ final class PaintCanvas extends JPanel {
 
             @Override
             public void mouseMoved(MouseEvent event) {
-                updateSelectionCursor(toDocumentCoordinate(event.getX()),
-                        toDocumentCoordinate(event.getY()));
+                int x = toDocumentCoordinate(event.getX());
+                int y = toDocumentCoordinate(event.getY());
+                if (mirrorEnabled && nearMirrorRotationHandle(x, y)) {
+                    setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+                } else if (mirrorEnabled && nearMirrorLine(x, y)) {
+                    setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+                } else if (isSelectionTool() && selection != null) {
+                    updateSelectionCursor(x, y);
+                } else {
+                    updateToolCursor();
+                }
             }
         });
         addMouseWheelListener(event -> {
@@ -182,6 +217,29 @@ final class PaintCanvas extends JPanel {
 
     void refreshDocumentSize() {
         updatePreferredSize();
+    }
+
+    Point toDocumentPoint(Point componentPoint) {
+        int x = toDocumentCoordinate(componentPoint.x);
+        int y = toDocumentCoordinate(componentPoint.y);
+        if (x < 0 || x >= document.getWidth() || y < 0 || y >= document.getHeight()) {
+            return null;
+        }
+        return new Point(x, y);
+    }
+
+    void importImage(BufferedImage image, Point center, boolean asNewLayer) {
+        PaintDocument.Snapshot before = document.snapshot();
+        if (asNewLayer) {
+            document.addLayer();
+        }
+        Graphics2D graphics = document.getActiveLayer().image.createGraphics();
+        graphics.setComposite(AlphaComposite.SrcOver);
+        graphics.drawImage(image, center.x - image.getWidth() / 2,
+                center.y - image.getHeight() / 2, null);
+        graphics.dispose();
+        document.commit(before);
+        repaint();
     }
 
     void centerDocumentOriginInViewport() {
@@ -282,7 +340,7 @@ final class PaintCanvas extends JPanel {
         if (tool == Tool.HAND) {
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         } else if (tool == Tool.SELECT || tool == Tool.LASSO || tool == Tool.PRIMITIVE
-                || tool == Tool.EYEDROPPER || tool == Tool.PENCIL) {
+                || tool == Tool.EYEDROPPER || isPixelTool()) {
             setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
         } else {
             setCursor(Cursor.getDefaultCursor());
@@ -305,8 +363,23 @@ final class PaintCanvas extends JPanel {
     }
 
     void setTool(Tool tool) {
+        placingMirrorLine = false;
+        settingMirrorLine = false;
         this.tool = tool;
         updateToolCursor();
+    }
+
+    void setMirrorEnabled(boolean enabled) {
+        mirrorEnabled = enabled;
+        repaint();
+    }
+
+    void beginMirrorLinePlacement() {
+        placingMirrorLine = true;
+        mirrorPreviewStart = null;
+        mirrorPreviewEnd = null;
+        setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+        repaint();
     }
 
     void setPrimitiveShape(PrimitiveShape primitiveShape) {
@@ -402,6 +475,16 @@ final class PaintCanvas extends JPanel {
     private void beginAction(MouseEvent event) {
         int documentX = toDocumentCoordinate(event.getX());
         int documentY = toDocumentCoordinate(event.getY());
+        if (placingMirrorLine) {
+            int x = clampX(documentX);
+            int y = clampY(documentY);
+            mirrorPlacementStart = new Point2D.Double(x, y);
+            mirrorPreviewStart = new Point2D.Double(x, y);
+            mirrorPreviewEnd = new Point2D.Double(x, y);
+            settingMirrorLine = true;
+            repaint();
+            return;
+        }
         if (tool == Tool.EYEDROPPER) {
             if (documentX >= 0 && documentX < document.getWidth()
                     && documentY >= 0 && documentY < document.getHeight()) {
@@ -419,12 +502,23 @@ final class PaintCanvas extends JPanel {
         startY = lastY = y;
         selectionPreview = null;
 
-        if (tool == Tool.BRUSH || tool == Tool.ERASER || tool == Tool.PENCIL) {
+        if (isDrawingTool()) {
             editBefore = document.snapshot();
             drawSegment(x, y, x, y);
         } else if (tool == Tool.BUCKET) {
             editBefore = document.snapshot();
             bucketFill(x, y);
+            if (mirrorEnabled) {
+                Point2D mirrored = mirrorTransform().transform(
+                        new Point2D.Double(x + 0.5, y + 0.5), null);
+                int mirroredX = (int) Math.floor(mirrored.getX());
+                int mirroredY = (int) Math.floor(mirrored.getY());
+                if (mirroredX >= 0 && mirroredX < document.getWidth()
+                        && mirroredY >= 0 && mirroredY < document.getHeight()
+                        && (mirroredX != x || mirroredY != y)) {
+                    bucketFill(mirroredX, mirroredY);
+                }
+            }
             document.commit(editBefore);
             editBefore = null;
         } else if (isPrimitiveTool()) {
@@ -524,8 +618,15 @@ final class PaintCanvas extends JPanel {
     private void continueAction(MouseEvent event) {
         int x = clampX(toDocumentCoordinate(event.getX()));
         int y = clampY(toDocumentCoordinate(event.getY()));
-        if (editBefore != null && !transformingSelection
-                && (tool == Tool.BRUSH || tool == Tool.ERASER || tool == Tool.PENCIL)) {
+        if (movingMirrorLine) {
+            updateMirrorLineMove(x, y);
+        } else if (rotatingMirrorLine) {
+            updateMirrorRotation(x, y);
+        } else if (settingMirrorLine) {
+            updateMirrorLinePreview(mirrorPlacementStart,
+                    new Point2D.Double(x, y));
+        } else if (editBefore != null && !transformingSelection
+                && isDrawingTool()) {
             drawSegment(lastX, lastY, x, y);
             lastX = x;
             lastY = y;
@@ -545,7 +646,28 @@ final class PaintCanvas extends JPanel {
     }
 
     private void finishAction() {
-        if (transformingSelection) {
+        if (movingMirrorLine) {
+            movingMirrorLine = false;
+            mirrorMoveStart = null;
+            mirrorMoveLineStart = null;
+            mirrorMoveLineEnd = null;
+            updateToolCursor();
+        } else if (rotatingMirrorLine) {
+            rotatingMirrorLine = false;
+            mirrorRotationCenter = null;
+            updateToolCursor();
+        } else if (settingMirrorLine) {
+            if (mirrorPreviewStart.distance(mirrorPreviewEnd) >= 1.0) {
+                mirrorLineStart = mirrorPreviewStart;
+                mirrorLineEnd = mirrorPreviewEnd;
+            }
+            mirrorPreviewStart = null;
+            mirrorPreviewEnd = null;
+            mirrorPlacementStart = null;
+            settingMirrorLine = false;
+            placingMirrorLine = false;
+            updateToolCursor();
+        } else if (transformingSelection) {
             boolean changed = !duplicatingSelection || !selectionTransform.isIdentity();
             List<Layer> layers = document.getLayers();
             for (int i = 0; i < floatingSelections.size(); i++) {
@@ -608,12 +730,9 @@ final class PaintCanvas extends JPanel {
     private void fillLassoPath(Shape path) {
         Graphics2D graphics = document.getActiveLayer().image.createGraphics();
         graphics.setClip(0, 0, document.getWidth(), document.getHeight());
-        if (selection != null) {
-            graphics.clip(selection);
-        }
         graphics.setComposite(AlphaComposite.SrcOver);
         graphics.setColor(color);
-        graphics.fill(path);
+        drawWithMirror(graphics, target -> target.fill(path));
         graphics.dispose();
     }
 
@@ -757,6 +876,144 @@ final class PaintCanvas extends JPanel {
         }
     }
 
+    private Point2D mirrorLineCenter() {
+        return new Point2D.Double((mirrorLineStart.x + mirrorLineEnd.x) / 2.0,
+                (mirrorLineStart.y + mirrorLineEnd.y) / 2.0);
+    }
+
+    private Point2D mirrorRotationHandle() {
+        double dx = mirrorLineEnd.x - mirrorLineStart.x;
+        double dy = mirrorLineEnd.y - mirrorLineStart.y;
+        double length = Math.hypot(dx, dy);
+        Point2D center = mirrorLineCenter();
+        return new Point2D.Double(center.getX() - dy / length * 24.0,
+                center.getY() + dx / length * 24.0);
+    }
+
+    private boolean nearMirrorRotationHandle(double x, double y) {
+        double dx = mirrorLineEnd.x - mirrorLineStart.x;
+        double dy = mirrorLineEnd.y - mirrorLineStart.y;
+        if (Math.hypot(dx, dy) < 1.0) {
+            return false;
+        }
+        Point2D handle = mirrorRotationHandle();
+        return Point2D.distance(x, y, handle.getX(), handle.getY()) <= 10.0;
+    }
+
+    private boolean nearMirrorLine(double x, double y) {
+        return Line2D.ptSegDist(mirrorLineStart.x, mirrorLineStart.y,
+                mirrorLineEnd.x, mirrorLineEnd.y, x, y) <= 8.0;
+    }
+
+    private void beginMirrorLineMove(int x, int y) {
+        movingMirrorLine = true;
+        mirrorMoveStart = new Point2D.Double(x, y);
+        mirrorMoveLineStart = new Point2D.Double(mirrorLineStart.x, mirrorLineStart.y);
+        mirrorMoveLineEnd = new Point2D.Double(mirrorLineEnd.x, mirrorLineEnd.y);
+    }
+
+    private void updateMirrorLineMove(int x, int y) {
+        double centerX = (mirrorMoveLineStart.x + mirrorMoveLineEnd.x) / 2.0;
+        double centerY = (mirrorMoveLineStart.y + mirrorMoveLineEnd.y) / 2.0;
+        double targetX = centerX + x - mirrorMoveStart.x;
+        double targetY = centerY + y - mirrorMoveStart.y;
+        double dx = Math.round(targetX / MIRROR_POSITION_GRID) * MIRROR_POSITION_GRID
+                - centerX;
+        double dy = Math.round(targetY / MIRROR_POSITION_GRID) * MIRROR_POSITION_GRID
+                - centerY;
+        mirrorLineStart = new Point2D.Double(mirrorMoveLineStart.x + dx,
+                mirrorMoveLineStart.y + dy);
+        mirrorLineEnd = new Point2D.Double(mirrorMoveLineEnd.x + dx,
+                mirrorMoveLineEnd.y + dy);
+    }
+
+    private void beginMirrorRotation() {
+        mirrorRotationCenter = new Point2D.Double(
+                (mirrorLineStart.x + mirrorLineEnd.x) / 2.0,
+                (mirrorLineStart.y + mirrorLineEnd.y) / 2.0);
+        mirrorRotationHalfLength = Point2D.distance(mirrorLineStart.x, mirrorLineStart.y,
+                mirrorLineEnd.x, mirrorLineEnd.y) / 2.0;
+        rotatingMirrorLine = true;
+        setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+    }
+
+    private void updateMirrorRotation(int x, int y) {
+        double handleAngle = Math.atan2(y - mirrorRotationCenter.y,
+                x - mirrorRotationCenter.x);
+        double angle = snapMirrorAngle(handleAngle - Math.PI / 2.0);
+        double dx = Math.cos(angle) * mirrorRotationHalfLength;
+        double dy = Math.sin(angle) * mirrorRotationHalfLength;
+        mirrorLineStart = new Point2D.Double(mirrorRotationCenter.x - dx,
+                mirrorRotationCenter.y - dy);
+        mirrorLineEnd = new Point2D.Double(mirrorRotationCenter.x + dx,
+                mirrorRotationCenter.y + dy);
+    }
+
+    private void updateMirrorLinePreview(Point2D start, Point2D end) {
+        double dx = end.getX() - start.getX();
+        double dy = end.getY() - start.getY();
+        double length = Math.hypot(dx, dy);
+        if (length < 1.0) {
+            mirrorPreviewStart = new Point2D.Double(start.getX(), start.getY());
+            mirrorPreviewEnd = new Point2D.Double(end.getX(), end.getY());
+            return;
+        }
+        double angle = snapMirrorAngle(Math.atan2(dy, dx));
+        double centerX = Math.round((start.getX() + end.getX()) / 2.0
+                / MIRROR_POSITION_GRID) * MIRROR_POSITION_GRID;
+        double centerY = Math.round((start.getY() + end.getY()) / 2.0
+                / MIRROR_POSITION_GRID) * MIRROR_POSITION_GRID;
+        double halfDx = length / 2.0 * Math.cos(angle);
+        double halfDy = length / 2.0 * Math.sin(angle);
+        mirrorPreviewStart = new Point2D.Double(centerX - halfDx, centerY - halfDy);
+        mirrorPreviewEnd = new Point2D.Double(centerX + halfDx, centerY + halfDy);
+    }
+
+    private double snapMirrorAngle(double angle) {
+        double step = Math.PI / 12.0;
+        return Math.round(angle / step) * step;
+    }
+
+    private AffineTransform mirrorTransform() {
+        double dx = mirrorLineEnd.x - mirrorLineStart.x;
+        double dy = mirrorLineEnd.y - mirrorLineStart.y;
+        double length = Math.hypot(dx, dy);
+        if (length < 1.0) {
+            return new AffineTransform();
+        }
+        double normalX = -dy / length;
+        double normalY = dx / length;
+        double offset = normalX * mirrorLineStart.x + normalY * mirrorLineStart.y;
+        return new AffineTransform(
+                1.0 - 2.0 * normalX * normalX,
+                -2.0 * normalX * normalY,
+                -2.0 * normalX * normalY,
+                1.0 - 2.0 * normalY * normalY,
+                2.0 * offset * normalX,
+                2.0 * offset * normalY);
+    }
+
+    private void drawWithMirror(Graphics2D graphics, Consumer<Graphics2D> drawOperation) {
+        Graphics2D original = (Graphics2D) graphics.create();
+        if (selection != null) {
+            original.clip(selection);
+        }
+        drawOperation.accept(original);
+        original.dispose();
+
+        if (!mirrorEnabled) {
+            return;
+        }
+        AffineTransform reflection = mirrorTransform();
+        Graphics2D mirrored = (Graphics2D) graphics.create();
+        mirrored.transform(reflection);
+        if (selection != null) {
+            mirrored.clip(reflection.createTransformedShape(selection));
+        }
+        drawOperation.accept(mirrored);
+        mirrored.dispose();
+    }
+
     private Shape createPrimitive(int x, int y) {
         if (primitiveShape == PrimitiveShape.LINE) {
             return new Line2D.Double(startX, startY, x, y);
@@ -778,6 +1035,18 @@ final class PaintCanvas extends JPanel {
         return tool == Tool.PRIMITIVE;
     }
 
+    private boolean isDrawingTool() {
+        return tool == Tool.BRUSH || tool == Tool.ERASER || isPixelTool();
+    }
+
+    private boolean isPixelTool() {
+        return tool == Tool.PENCIL || tool == Tool.PIXEL_ERASER;
+    }
+
+    private boolean isEraserTool() {
+        return tool == Tool.ERASER || tool == Tool.PIXEL_ERASER;
+    }
+
     private void drawPrimitive(Shape shape) {
         Graphics2D graphics = document.getActiveLayer().image.createGraphics();
         graphics.setClip(0, 0, document.getWidth(), document.getHeight());
@@ -786,10 +1055,7 @@ final class PaintCanvas extends JPanel {
         graphics.setStroke(new BasicStroke(brushSize, BasicStroke.CAP_ROUND,
                 BasicStroke.JOIN_ROUND));
         graphics.setColor(color);
-        if (selection != null) {
-            graphics.clip(selection);
-        }
-        graphics.draw(shape);
+        drawWithMirror(graphics, target -> target.draw(shape));
         graphics.dispose();
     }
 
@@ -797,30 +1063,29 @@ final class PaintCanvas extends JPanel {
         Graphics2D graphics = document.getActiveLayer().image.createGraphics();
         graphics.setClip(0, 0, document.getWidth(), document.getHeight());
         graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
-                tool == Tool.PENCIL ? RenderingHints.VALUE_ANTIALIAS_OFF
+                isPixelTool() ? RenderingHints.VALUE_ANTIALIAS_OFF
                         : RenderingHints.VALUE_ANTIALIAS_ON);
-        if (selection != null) {
-            graphics.clip(selection);
-        }
-        int cap = tool == Tool.PENCIL ? BasicStroke.CAP_SQUARE : BasicStroke.CAP_ROUND;
-        int join = tool == Tool.PENCIL ? BasicStroke.JOIN_MITER : BasicStroke.JOIN_ROUND;
-        int strokeSize = tool == Tool.PENCIL ? 1 : brushSize;
+        int cap = isPixelTool() ? BasicStroke.CAP_SQUARE : BasicStroke.CAP_ROUND;
+        int join = isPixelTool() ? BasicStroke.JOIN_MITER : BasicStroke.JOIN_ROUND;
+        int strokeSize = isPixelTool() ? 1 : brushSize;
         graphics.setStroke(new BasicStroke(strokeSize, cap, join));
-        if (tool == Tool.ERASER) {
-            graphics.setComposite(AlphaComposite.Clear);
-        } else {
-            graphics.setComposite(AlphaComposite.SrcOver);
-            graphics.setColor(color);
-        }
-        graphics.drawLine(x1, y1, x2, y2);
-        if (x1 == x2 && y1 == y2) {
-            if (tool == Tool.PENCIL) {
-                graphics.fillRect(x1, y1, 1, 1);
+        drawWithMirror(graphics, target -> {
+            if (isEraserTool()) {
+                target.setComposite(AlphaComposite.Clear);
             } else {
-                graphics.fill(new Ellipse2D.Double(x1 - brushSize / 2.0,
-                        y1 - brushSize / 2.0, brushSize, brushSize));
+                target.setComposite(AlphaComposite.SrcOver);
+                target.setColor(color);
             }
-        }
+            target.drawLine(x1, y1, x2, y2);
+            if (x1 == x2 && y1 == y2) {
+                if (isPixelTool()) {
+                    target.fillRect(x1, y1, 1, 1);
+                } else {
+                    target.fill(new Ellipse2D.Double(x1 - brushSize / 2.0,
+                            y1 - brushSize / 2.0, brushSize, brushSize));
+                }
+            }
+        });
         graphics.dispose();
         repaint();
     }
@@ -943,13 +1208,35 @@ final class PaintCanvas extends JPanel {
             preview.setStroke(new BasicStroke(brushSize, BasicStroke.CAP_ROUND,
                     BasicStroke.JOIN_ROUND));
             preview.setColor(color);
-            if (selection != null) {
-                preview.clip(selection);
-            }
-            preview.draw(primitivePreview);
+            drawWithMirror(preview, target -> target.draw(primitivePreview));
             preview.dispose();
         }
         canvasArea.dispose();
+
+        if (mirrorEnabled || placingMirrorLine || settingMirrorLine) {
+            Point2D start = settingMirrorLine ? mirrorPreviewStart : mirrorLineStart;
+            Point2D end = settingMirrorLine ? mirrorPreviewEnd : mirrorLineEnd;
+            g.setColor(new Color(0, 170, 230));
+            g.setStroke(new BasicStroke((float) (1.5 / zoom), BasicStroke.CAP_BUTT,
+                    BasicStroke.JOIN_ROUND, 10.0f,
+                    new float[]{(float) (7.0 / zoom), (float) (4.0 / zoom)}, 0.0f));
+            g.draw(new Line2D.Double(start, end));
+            if (mirrorEnabled && !placingMirrorLine && !settingMirrorLine) {
+                Point2D center = mirrorLineCenter();
+                Point2D handle = mirrorRotationHandle();
+                g.setStroke(new BasicStroke((float) (1.0 / zoom)));
+                g.setColor(Color.WHITE);
+                g.draw(new Line2D.Double(center, handle));
+                double handleRadius = 7.0 / zoom;
+                Ellipse2D rotationHandle = new Ellipse2D.Double(
+                        handle.getX() - handleRadius, handle.getY() - handleRadius,
+                        handleRadius * 2.0, handleRadius * 2.0);
+                g.setColor(new Color(30, 120, 190));
+                g.fill(rotationHandle);
+                g.setColor(Color.WHITE);
+                g.draw(rotationHandle);
+            }
+        }
 
         g.setColor(Color.BLACK);
         g.setStroke(new BasicStroke((float) (1.0 / zoom)));
@@ -965,6 +1252,14 @@ final class PaintCanvas extends JPanel {
             g.setStroke(new BasicStroke((float) (1.0 / zoom), BasicStroke.CAP_BUTT,
                     BasicStroke.JOIN_ROUND, 10.0f, new float[]{5.0f, 5.0f}, 5.0f));
             g.draw(outline);
+            if (mirrorEnabled && tool == Tool.LASSO && lassoMode == LassoMode.FILL
+                    && selectionPreview != null) {
+                Shape mirroredOutline = mirrorTransform().createTransformedShape(outline);
+                g.setColor(Color.WHITE);
+                g.draw(mirroredOutline);
+                g.setColor(Color.BLACK);
+                g.draw(mirroredOutline);
+            }
             if (selectionPreview == null && isSelectionTool()) {
                 drawSelectionHandles(g, selection.getBounds2D());
             }

@@ -6,13 +6,18 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.GridLayout;
 import java.awt.Insets;
+import java.awt.Point;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.UnsupportedFlavorException;
 import java.awt.event.ActionEvent;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
 import java.util.function.IntConsumer;
 
 import javax.imageio.ImageIO;
@@ -20,6 +25,7 @@ import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
+import javax.swing.JCheckBoxMenuItem;
 import javax.swing.JComboBox;
 import javax.swing.JFileChooser;
 import javax.swing.JFormattedTextField;
@@ -34,9 +40,11 @@ import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.JScrollPane;
 import javax.swing.JToolBar;
+import javax.swing.JToggleButton;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
+import javax.swing.TransferHandler;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.text.NumberFormatter;
 
@@ -47,6 +55,7 @@ final class PaintWindow extends JFrame {
     private final JList<String> layerList = new JList<>(layerListModel);
     private final JLabel zoomLabel = new JLabel("100%");
     private final JFormattedTextField layerOpacity;
+    private DockingWorkspace dockingWorkspace;
     private PaintCanvas.Tool activeTool = PaintCanvas.Tool.BRUSH;
     private PaintCanvas.PrimitiveShape primitiveShape = PaintCanvas.PrimitiveShape.LINE;
     private PaintCanvas.LassoMode lassoMode = PaintCanvas.LassoMode.SELECT;
@@ -66,9 +75,11 @@ final class PaintWindow extends JFrame {
         });
         setLayout(new BorderLayout());
         setMinimumSize(new Dimension(900, 650));
+        dockingWorkspace = createDockingWorkspace();
+        installImageDropHandler();
         setJMenuBar(createMenuBar());
 
-        add(createDockingWorkspace(), BorderLayout.CENTER);
+        add(dockingWorkspace, BorderLayout.CENTER);
         installShortcuts();
         refreshLayerList();
         pack();
@@ -89,6 +100,79 @@ final class PaintWindow extends JFrame {
         workspace.addPanel("Zoom and History", createZoomAndHistoryPanel(),
                 DockingWorkspace.Position.BOTTOM);
         return workspace;
+    }
+
+    private void installImageDropHandler() {
+        canvas.setTransferHandler(new TransferHandler() {
+            @Override
+            public boolean canImport(TransferSupport support) {
+                return support.isDrop()
+                        && support.isDataFlavorSupported(DataFlavor.javaFileListFlavor);
+            }
+
+            @Override
+            public boolean importData(TransferSupport support) {
+                if (!canImport(support)) {
+                    return false;
+                }
+                Point dropPoint = support.getDropLocation().getDropPoint();
+                Point documentPoint = canvas.toDocumentPoint(dropPoint);
+                if (documentPoint == null) {
+                    JOptionPane.showMessageDialog(PaintWindow.this,
+                            "Drop the image onto the canvas area.",
+                            "Image Import", JOptionPane.INFORMATION_MESSAGE);
+                    return false;
+                }
+                try {
+                    Object transferData = support.getTransferable()
+                            .getTransferData(DataFlavor.javaFileListFlavor);
+                    if (!(transferData instanceof List<?> files) || files.size() != 1
+                            || !(files.get(0) instanceof File file)) {
+                        JOptionPane.showMessageDialog(PaintWindow.this,
+                                "Drop one image file at a time.",
+                                "Image Import", JOptionPane.INFORMATION_MESSAGE);
+                        return false;
+                    }
+                    BufferedImage image = ImageIO.read(file);
+                    if (image == null) {
+                        JOptionPane.showMessageDialog(PaintWindow.this,
+                                "The dropped file is not a supported image: " + file.getName(),
+                                "Image Import", JOptionPane.ERROR_MESSAGE);
+                        return false;
+                    }
+                    if ((support.getSourceDropActions() & TransferHandler.COPY) != 0) {
+                        support.setDropAction(TransferHandler.COPY);
+                    }
+                    showImageImportMenu(image, documentPoint, dropPoint, file.getName());
+                    return true;
+                } catch (UnsupportedFlavorException | IOException exception) {
+                    JOptionPane.showMessageDialog(PaintWindow.this,
+                            "Could not read the dropped image: " + exception.getMessage(),
+                            "Image Import", JOptionPane.ERROR_MESSAGE);
+                    return false;
+                }
+            }
+        });
+    }
+
+    private void showImageImportMenu(BufferedImage image, Point center, Point dropPoint,
+            String fileName) {
+        JPopupMenu menu = new JPopupMenu("Import " + fileName);
+        JMenuItem newLayer = new JMenuItem("Import as new layer");
+        newLayer.setToolTipText("Create a new layer containing the dropped image");
+        newLayer.addActionListener(event -> importDroppedImage(image, center, true));
+        menu.add(newLayer);
+
+        JMenuItem merge = new JMenuItem("Merge into active layer");
+        merge.setToolTipText("Draw the dropped image onto the current layer");
+        merge.addActionListener(event -> importDroppedImage(image, center, false));
+        menu.add(merge);
+        menu.show(canvas, dropPoint.x, dropPoint.y);
+    }
+
+    private void importDroppedImage(BufferedImage image, Point center, boolean asNewLayer) {
+        canvas.importImage(image, center, asNewLayer);
+        refreshLayerList();
     }
 
     private void promptStartupCanvas() {
@@ -181,6 +265,7 @@ final class PaintWindow extends JFrame {
         JMenuBar menuBar = new JMenuBar();
         JMenu fileMenu = new JMenu("File");
         JMenu editMenu = new JMenu("Edit");
+        JMenu viewMenu = new JMenu("View");
         JMenu canvasMenu = new JMenu("Canvas");
         JMenu helpMenu = new JMenu("Help");
 
@@ -200,6 +285,14 @@ final class PaintWindow extends JFrame {
         delete.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0));
         delete.addActionListener(event -> canvas.deleteSelection());
         editMenu.add(delete);
+
+        for (String title : dockingWorkspace.getPanelTitles()) {
+            JCheckBoxMenuItem item = new JCheckBoxMenuItem(title,
+                    dockingWorkspace.isPanelVisible(title));
+            item.addActionListener(event ->
+                    dockingWorkspace.setPanelVisible(title, item.isSelected()));
+            viewMenu.add(item);
+        }
 
         JMenuItem about = new JMenuItem("Credits");
         about.addActionListener(event -> JOptionPane.showMessageDialog(this,
@@ -234,6 +327,7 @@ final class PaintWindow extends JFrame {
 
         menuBar.add(fileMenu);
         menuBar.add(editMenu);
+        menuBar.add(viewMenu);
         menuBar.add(canvasMenu);
         menuBar.add(helpMenu);
         return menuBar;
@@ -265,6 +359,20 @@ final class PaintWindow extends JFrame {
         JButton delete = new JButton("Delete");
         delete.addActionListener(event -> canvas.deleteSelection());
         toolbar.add(delete);
+        JToggleButton mirror = new JToggleButton("Mirror");
+        mirror.setToolTipText(
+                "Mirror drawing; drag the line to move it or its circle to rotate");
+        mirror.addActionListener(event -> canvas.setMirrorEnabled(mirror.isSelected()));
+        toolbar.add(mirror);
+        JButton setMirrorLine = new JButton("Set Mirror Line");
+        setMirrorLine.setToolTipText("Drag to set the line; its midpoint snaps to an 8-pixel "
+                + "grid and its angle to 15 degrees");
+        setMirrorLine.addActionListener(event -> {
+            mirror.setSelected(true);
+            canvas.setMirrorEnabled(true);
+            canvas.beginMirrorLinePlacement();
+        });
+        toolbar.add(setMirrorLine);
         return toolbar;
     }
 
@@ -351,12 +459,13 @@ final class PaintWindow extends JFrame {
 
         JButton menuButton = new JButton("\u25BE");
         menuButton.setMargin(new Insets(2, 5, 2, 5));
-        menuButton.setToolTipText("Choose a tool (keys 1-9)");
+        menuButton.setToolTipText("Choose a tool (keys 0-9)");
         JPopupMenu toolMenu = new JPopupMenu();
         PaintCanvas.Tool[] tools = {
             PaintCanvas.Tool.BRUSH, PaintCanvas.Tool.ERASER, PaintCanvas.Tool.BUCKET,
             PaintCanvas.Tool.SELECT, PaintCanvas.Tool.LASSO, PaintCanvas.Tool.PRIMITIVE,
-            PaintCanvas.Tool.HAND, PaintCanvas.Tool.EYEDROPPER, PaintCanvas.Tool.PENCIL
+            PaintCanvas.Tool.HAND, PaintCanvas.Tool.EYEDROPPER, PaintCanvas.Tool.PENCIL,
+            PaintCanvas.Tool.PIXEL_ERASER
         };
         for (PaintCanvas.Tool tool : tools) {
             JMenuItem item = new JMenuItem(toolKey(tool) + "  " + toolName(tool));
@@ -378,7 +487,7 @@ final class PaintWindow extends JFrame {
         JButton primitiveButton = new JButton("Primitive: " + primitiveName(primitiveShape));
         primitiveButton.setMargin(new Insets(2, 8, 2, 8));
         primitiveButton.setToolTipText("Use the selected primitive shape");
-        primitiveButton.addActionListener(event -> canvas.setTool(PaintCanvas.Tool.PRIMITIVE));
+        primitiveButton.addActionListener(event -> selectTool(PaintCanvas.Tool.PRIMITIVE));
 
         JButton menuButton = new JButton("\u25BE");
         menuButton.setMargin(new Insets(2, 5, 2, 5));
@@ -407,7 +516,7 @@ final class PaintWindow extends JFrame {
         JButton lassoButton = new JButton("Lasso: " + lassoModeName(lassoMode));
         lassoButton.setMargin(new Insets(2, 8, 2, 8));
         lassoButton.setToolTipText("Use the selected lasso mode");
-        lassoButton.addActionListener(event -> canvas.setTool(PaintCanvas.Tool.LASSO));
+        lassoButton.addActionListener(event -> selectTool(PaintCanvas.Tool.LASSO));
 
         JButton menuButton = new JButton("\u25BE");
         menuButton.setMargin(new Insets(2, 5, 2, 5));
@@ -422,6 +531,7 @@ final class PaintWindow extends JFrame {
                 lassoMode = mode;
                 lassoButton.setText("Lasso: " + lassoModeName(mode));
                 lassoButton.setToolTipText(item.getToolTipText());
+                selectTool(PaintCanvas.Tool.LASSO);
                 canvas.setLassoMode(mode);
             });
             lassoMenu.add(item);
@@ -445,6 +555,9 @@ final class PaintWindow extends JFrame {
     }
 
     private String toolName(PaintCanvas.Tool tool) {
+        if (tool == PaintCanvas.Tool.PIXEL_ERASER) {
+            return "Pixel Eraser";
+        }
         String name = tool.name().toLowerCase(java.util.Locale.ROOT);
         return Character.toUpperCase(name.charAt(0)) + name.substring(1);
     }
@@ -459,6 +572,10 @@ final class PaintWindow extends JFrame {
     private String toolTooltip(PaintCanvas.Tool tool) {
         if (tool == PaintCanvas.Tool.PENCIL) {
             return "Draw one-pixel, hard-edged strokes (key " + toolKey(tool) + ")";
+        }
+        if (tool == PaintCanvas.Tool.PIXEL_ERASER) {
+            return "Erase one pixel at a time with hard-edged strokes (key "
+                    + toolKey(tool) + ")";
         }
         if (tool == PaintCanvas.Tool.SELECT) {
             return "Select, move, resize with handles, or rotate with the top handle (key "
@@ -481,6 +598,7 @@ final class PaintWindow extends JFrame {
             case HAND: return 7;
             case EYEDROPPER: return 8;
             case PENCIL: return 9;
+            case PIXEL_ERASER: return 0;
             default: return 0;
         }
     }
@@ -488,12 +606,14 @@ final class PaintWindow extends JFrame {
     private void installToolShortcuts() {
         int[] keyCodes = {
             KeyEvent.VK_1, KeyEvent.VK_2, KeyEvent.VK_3, KeyEvent.VK_4,
-            KeyEvent.VK_5, KeyEvent.VK_6, KeyEvent.VK_7, KeyEvent.VK_8, KeyEvent.VK_9
+            KeyEvent.VK_5, KeyEvent.VK_6, KeyEvent.VK_7, KeyEvent.VK_8, KeyEvent.VK_9,
+            KeyEvent.VK_0
         };
         PaintCanvas.Tool[] tools = {
             PaintCanvas.Tool.BRUSH, PaintCanvas.Tool.ERASER, PaintCanvas.Tool.BUCKET,
             PaintCanvas.Tool.SELECT, PaintCanvas.Tool.LASSO, PaintCanvas.Tool.PRIMITIVE,
-            PaintCanvas.Tool.HAND, PaintCanvas.Tool.EYEDROPPER, PaintCanvas.Tool.PENCIL
+            PaintCanvas.Tool.HAND, PaintCanvas.Tool.EYEDROPPER, PaintCanvas.Tool.PENCIL,
+            PaintCanvas.Tool.PIXEL_ERASER
         };
         for (int i = 0; i < tools.length; i++) {
             PaintCanvas.Tool tool = tools[i];
