@@ -5,7 +5,7 @@
 
   <groupId>io.github.mfirash.irispaint</groupId>
   <artifactId>Irispaint</artifactId>
-  <version>0.0.2</version>
+  <version>0.0.4</version>
 
   <name>Irispaint</name>
 
@@ -40,6 +40,65 @@
   </dependencies>
 
   <build>
+    <plugins>
+      <plugin>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration>
+          <archive>
+            <manifest>
+              <mainClass>io.github.mfirash.irispaint.Main</mainClass>
+            </manifest>
+          </archive>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <executions>
+          <execution>
+            <id>create-bundled-runtime</id>
+            <phase>prepare-package</phase>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <configuration>
+              <executable>${jlink.executable}</executable>
+              <arguments>
+                <argument>--add-modules</argument>
+                <argument>java.desktop</argument>
+                <argument>--strip-debug</argument>
+                <argument>--no-header-files</argument>
+                <argument>--no-man-pages</argument>
+                <argument>--compress=2</argument>
+                <argument>--output</argument>
+                <argument>${project.build.directory}/dist/runtime</argument>
+              </arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <artifactId>maven-assembly-plugin</artifactId>
+        <version>3.7.1</version>
+        <configuration>
+          <descriptors>
+            <descriptor>src/assembly/distribution.xml</descriptor>
+          </descriptors>
+          <finalName>${project.artifactId}-${project.version}-${dist.platform}</finalName>
+          <appendAssemblyId>false</appendAssemblyId>
+        </configuration>
+        <executions>
+          <execution>
+            <id>create-platform-zip</id>
+            <phase>package</phase>
+            <goals>
+              <goal>single</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
     <pluginManagement><!-- lock down plugins versions to avoid using Maven defaults (may be moved to parent pom) -->
       <plugins>
         <!-- clean lifecycle, see https://maven.apache.org/ref/current/maven-core/lifecycles.html#clean_Lifecycle -->
@@ -84,4 +143,43 @@
       </plugins>
     </pluginManagement>
   </build>
+
+  <profiles>
+    <profile>
+      <id>bundle-windows</id>
+      <activation>
+        <os>
+          <family>windows</family>
+        </os>
+      </activation>
+      <properties>
+        <dist.platform>windows-x64</dist.platform>
+        <jlink.executable>${java.home}/bin/jlink.exe</jlink.executable>
+      </properties>
+    </profile>
+    <profile>
+      <id>bundle-macos</id>
+      <activation>
+        <os>
+          <family>mac</family>
+        </os>
+      </activation>
+      <properties>
+        <dist.platform>macos-${os.arch}</dist.platform>
+        <jlink.executable>${java.home}/bin/jlink</jlink.executable>
+      </properties>
+    </profile>
+    <profile>
+      <id>bundle-linux</id>
+      <activation>
+        <os>
+          <name>Linux</name>
+        </os>
+      </activation>
+      <properties>
+        <dist.platform>linux-${os.arch}</dist.platform>
+        <jlink.executable>${java.home}/bin/jlink</jlink.executable>
+      </properties>
+    </profile>
+  </profiles>
 </project>
